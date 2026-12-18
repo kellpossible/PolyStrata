@@ -10148,7 +10148,8 @@ class Service:
         if getattr(self, "telemetry", None) is None:
             from serve.telemetry import Telemetry
             self.telemetry = Telemetry(extra=lambda: {"tok_s": self._tok_s(), "tok_s_mean": self._tok_s_mean(),
-                                                    "prefill_tok_s_mean": self._prefill_tok_s_mean()},
+                                                    "prefill_tok_s_mean": self._prefill_tok_s_mean(),
+                                                    "expert_slots": self._expert_slots()},
                                        gpu_index=int(getattr(self, "gpu_index", 0) or 0),
                                        gpu_indices=getattr(self, "gpu_indices", None),
                                        amd=getattr(self, "backend", None) == "hip")
@@ -10161,6 +10162,11 @@ class Service:
                         return True
                     return any((g.get("util") or 0) >= 10 for g in (now.get("gpus") or ()))
                 self.engine.gpu_busy = _any_gpu_busy
+
+    def _expert_slots(self):
+        """The experts in VRAM now, as the engine last said (strata-poly's CSTAT lines keep it current as the expert
+        cache gives VRAM to the attention caches and takes it back)."""
+        return (getattr(getattr(self, "engine", None), "info", None) or {}).get("expert_slots")
 
     def _tok_s(self):
         """tok/s over the last RATE_WINDOW_S seconds.  Returns 0.0 while nothing is generating.  With parallel requests:

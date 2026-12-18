@@ -1909,6 +1909,26 @@ class Cgroup:
         return max(int(cur) - cache, 0)
 
 
+# the CPU package's own sensor, by the drivers psutil names: AMD (k10temp, zenpower), Intel (coretemp), ARM boards
+# (cpu_thermal); the first label found wins, in this order
+CPU_SENSORS = (("k10temp", ("Tctl", "Tdie", "")), ("zenpower", ("Tdie", "Tctl", "")),
+               ("coretemp", ("Package id 0", "")), ("cpu_thermal", ("",)))
+
+
+def cpu_temp(temps):
+    """The CPU's temperature in °C from psutil.sensors_temperatures() (`temps`), or None when no known CPU sensor is
+    there (Windows and macOS have no sensors_temperatures; a board's acpitz is not the CPU's)."""
+    for driver, labels in CPU_SENSORS:
+        readings = temps.get(driver) or []
+        for label in labels:
+            for r in readings:
+                if (r.label or "") == label and r.current is not None:
+                    return float(r.current)
+        if readings and readings[0].current is not None:
+            return float(readings[0].current)
+    return None
+
+
 # ------------------------------------------------------------------------------------------------ the sampler
 # usable bandwidth of one lane per PCIe generation, GB/s (after the line code): only the ORDER matters here
 PCIE_LANE_GBS = {1: 0.25, 2: 0.5, 3: 0.985, 4: 1.969, 5: 3.938, 6: 7.563}
@@ -2106,6 +2126,12 @@ class Telemetry:
         except Exception:  # noqa: BLE001 - memory pressure telemetry must never kill the sampler loop
             s["memory_pressure"] = None
         s["disk_read_mb"], s["disk_write_mb"] = self._disk()
+        ps = getattr(self, "ps", None)
+        if ps and hasattr(ps, "sensors_temperatures"):
+            try:
+                s["cpu_temp"] = cpu_temp(ps.sensors_temperatures() or {})
+            except Exception:  # noqa: BLE001 - CPU temperature telemetry must never kill the sampler loop
+                pass
         if self.extra:
             try:
                 s.update(self.extra())
@@ -2142,7 +2168,7 @@ class Telemetry:
                     continue
                 self.now = s
                 for k in ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power", "gpu_pcie_rx_mb", "cpu", "ram_used",
-                          "disk_read_mb", "tok_s", "prefill_tok_s_mean"):
+                          "disk_read_mb", "tok_s", "prefill_tok_s_mean", "cpu_temp", "disk_write_mb", "expert_slots"):
                     v = s.get(k)
                     self.hist[k].append(round(v, 2) if isinstance(v, float) else v)
             self._stop.wait(1.0)

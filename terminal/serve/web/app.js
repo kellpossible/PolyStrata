@@ -213,18 +213,22 @@ $("model-select").onchange = async () => {
 };
 
 // ------------------------------------------------------------------ Monitor
-const METRICS = [
+const METRICS = [   // in groups: the model and its memory, the GPU, the CPU and the disk
   {key: "model", label: "Model", icon: "info", unit: ""},
   {key: "speed", label: "Speed", icon: "gauge", unit: "t/s", series: "tok_s"},
+  {key: "experts", label: "Experts in VRAM", icon: "experts", unit: "", series: "expert_slots"},
+  {key: "vram", label: "VRAM", icon: "layers", unit: "GB", series: "gpu_mem_used"},
+  {key: "ram", label: "System RAM", icon: "memory", unit: "GB", series: "ram_used"},
   // #5484: what the load is (NVML, amdgpu and the Mac report time busy, not compute in use)
   {key: "gpu", label: "GPU load", icon: "gpu", unit: "%", series: "gpu_util", max: 100,
    hint: "Share of the time the GPU had work to do. It does not say how much of its compute is in use."},
-  {key: "vram", label: "VRAM", icon: "layers", unit: "GB", series: "gpu_mem_used"},
   {key: "temp", label: "GPU temp", icon: "thermometer", unit: "°C", series: "gpu_temp", tone: "warn"},
   {key: "power", label: "Power", icon: "bolt", unit: "W", series: "gpu_power"},
   {key: "pcie", label: "PCIe", icon: "link", unit: "", series: "gpu_pcie_rx_mb", tone: "info"},
   {key: "cpu", label: "CPU", icon: "cpu", unit: "%", series: "cpu", max: 100},
+  {key: "cputemp", label: "CPU temp", icon: "thermometer", unit: "°C", series: "cpu_temp", tone: "warn"},
   {key: "disk", label: "Disk read", icon: "disk", unit: "MB/s", series: "disk_read_mb", tone: "info"},
+  {key: "diskw", label: "Disk write", icon: "disk", unit: "MB/s", series: "disk_write_mb", tone: "info"},
 ];
 $("metrics").innerHTML = METRICS.map((m) => `
   <div class="st-card metric-card${m.key === "model" ? " model-card" : ""}"><div class="st-metric">
@@ -790,10 +794,28 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, bottl
     setMetric("disk", null, "", st.psutil ? "" : "needs psutil (setup installs it)");
   } else {
     const big = hw.disk_read_mb >= 1000;
-    setMetric("disk", big ? fmt(hw.disk_read_mb / 1024, 2) : fmt(hw.disk_read_mb, hw.disk_read_mb < 10 ? 1 : 0), big ? "GB/s" : "MB/s",
-              hw.disk_write_mb == null ? "" : `write ${fmt(hw.disk_write_mb, 1)} MB/s`);
+    setMetric("disk", big ? fmt(hw.disk_read_mb / 1024, 2) : fmt(hw.disk_read_mb, hw.disk_read_mb < 10 ? 1 : 0), big ? "GB/s" : "MB/s", "");
   }
   spark("sp-disk", h.disk_read_mb);
+  if (hw.disk_write_mb == null) {
+    setMetric("diskw", null, "", st.psutil ? "" : "needs psutil (setup installs it)");
+  } else {
+    const big = hw.disk_write_mb >= 1000;
+    setMetric("diskw", big ? fmt(hw.disk_write_mb / 1024, 2) : fmt(hw.disk_write_mb, hw.disk_write_mb < 10 ? 1 : 0),
+              big ? "GB/s" : "MB/s", "");
+  }
+  spark("sp-diskw", h.disk_write_mb);
+  // the expert cache as it gives VRAM to the attention caches and takes it back (strata-poly's CSTAT lines), and the
+  // rest of the PC
+  setMetric("experts", eng.expert_slots ? fmt(eng.expert_slots) : null, eng.experts ? `/ ${fmt(eng.experts)}` : "",
+            eng.expert_cache_mib ? `${gb(eng.expert_cache_mib * 1048576)} GB of VRAM` : "");
+  spark("sp-experts", h.expert_slots, eng.experts);
+  setMetric("cputemp", hw.cpu_temp == null ? null : fmt(hw.cpu_temp), "°C",
+            hw.cpu_temp == null ? (st.psutil ? "no CPU sensor found" : "needs psutil (setup installs it)") : st.cpu_name || "");
+  spark("sp-cputemp", h.cpu_temp, 100);
+  setMetric("ram", hw.ram_used == null ? null : gb(hw.ram_used), hw.ram_total ? `/ ${gb(hw.ram_total, 0)} GB` : "GB",
+            hw.ram_total ? `${fmt((100 * hw.ram_used) / hw.ram_total)}% in use` : "");
+  spark("sp-ram", h.ram_used, hw.ram_total);
   // power and temperature averages (#4968); after the cards block above so that block stays self-contained
   sampleHw(hw, !!live.state && live.state !== "idle" && live.state !== "unloaded", `${totals && totals.since}|${eng.model || ""}`);
 
