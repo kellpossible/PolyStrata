@@ -229,6 +229,10 @@ const METRICS = [   // in groups: the model and its memory, the GPU, the CPU and
   {key: "cputemp", label: "CPU temp", icon: "thermometer", unit: "°C", series: "cpu_temp", tone: "warn"},
   {key: "disk", label: "Disk read", icon: "disk", unit: "MB/s", series: "disk_read_mb", tone: "info"},
   {key: "diskw", label: "Disk write", icon: "disk", unit: "MB/s", series: "disk_write_mb", tone: "info"},
+  {key: "thermal", label: "SSD temp", icon: "thermometer", unit: "°C", series: "thermal_temp", tone: "warn",
+   hint: "The SSD's temperature, as the thermal throttle reads it (the run config's \"thermal\" section). Dashed: where the throttle starts and where it is full."},
+  {key: "throttle", label: "Thermal throttle", icon: "thermometer", unit: "%", series: "thermal_pause", max: 100, tone: "warn",
+   hint: "The share of the time the engine is paused to cool the SSD, CPU or GPU: above a sensor's start mark it is stopped for part of every few seconds, more as it gets hotter. Speed reads lower meanwhile."},
 ];
 $("metrics").innerHTML = METRICS.map((m) => `
   <div class="st-card metric-card${m.key === "model" ? " model-card" : ""}"><div class="st-metric">
@@ -244,14 +248,20 @@ $("metrics").innerHTML = METRICS.map((m) => `
       stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>
       ${m.key === "speed" ? `<g id="sp-prefill" class="speed-prefill"><path class="area" fill="currentColor" opacity=".12"/>
       <path class="line" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"
-      stroke-linecap="round" vector-effect="non-scaling-stroke"/></g>` : ""}</svg>`}</div></div>`).join("");
+      stroke-linecap="round" vector-effect="non-scaling-stroke"/></g>` : ""}${["thermal", "cputemp", "temp"].includes(m.key) ? `<path class="mark" fill="none"
+      stroke="currentColor" stroke-width="1" stroke-dasharray="3 3" opacity=".55" vector-effect="non-scaling-stroke"/>` : ""}</svg>`}</div></div>`).join("");
 
-function spark(id, values, max) {
+// marks: levels drawn as dashed lines (a card whose svg has a .mark path); floor: the value at the bottom (default 0)
+function spark(id, values, max, marks, floor) {
   const svg = $(id);
-  const v = (values || []).map((x) => (x == null ? 0 : x));
+  const v = (values || []).map((x) => (x == null ? (floor || 0) : x));
+  const top = Math.max(max || 0, ...v, ...(marks || []), 1);
+  const lo = Math.min(floor || 0, ...v);
+  const y = (x) => 30 - ((x - lo) / Math.max(top - lo, 1e-9)) * 26;
+  const mark = svg.querySelector(".mark");
+  if (mark) mark.setAttribute("d", (marks || []).map((m) => `M0,${y(m).toFixed(2)}L100,${y(m).toFixed(2)}`).join(""));
   if (v.length < 2) { svg.querySelector(".line").setAttribute("d", ""); svg.querySelector(".area").setAttribute("d", ""); return; }
-  const top = Math.max(max || 0, ...v, 1);
-  const pts = v.map((x, i) => [(i / (v.length - 1)) * 100, 30 - (x / top) * 26]);
+  const pts = v.map((x, i) => [(i / (v.length - 1)) * 100, y(x)]);
   const line = pts.map((p, i) => `${i ? "L" : "M"}${p[0].toFixed(2)},${p[1].toFixed(2)}`).join("");
   svg.querySelector(".line").setAttribute("d", line);
   svg.querySelector(".area").setAttribute("d", `${line}L100,32L0,32Z`);
@@ -812,7 +822,31 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, bottl
   spark("sp-experts", h.expert_slots, eng.experts);
   setMetric("cputemp", hw.cpu_temp == null ? null : fmt(hw.cpu_temp), "°C",
             hw.cpu_temp == null ? (st.psutil ? "no CPU sensor found" : "needs psutil (setup installs it)") : st.cpu_name || "");
-  spark("sp-cputemp", h.cpu_temp, 100);
+  // the thermal throttle (serve/thermal.py): each watched sensor's marks on its temperature card, the SSD's own card,
+  // and the share of the time the engine is paused, with the sensor that asks for it
+  const th = hw.thermal, ths = (th && th.sensors) || {};
+  const marks = (x) => (x ? [x.start_c, x.max_c] : []);
+  const markNote = (x) => (x ? ` · throttle from ${fmt(x.start_c)} °C, full at ${fmt(x.max_c)} °C` : "");
+  spark("sp-cputemp", h.cpu_temp, ths.cpu ? ths.cpu.max_c + 4 : 100, marks(ths.cpu), ths.cpu ? 30 : 0);
+  if (ths.cpu && hw.cpu_temp != null) $("ms-cputemp").textContent += markNote(ths.cpu);
+  if (ths.gpu) {
+    spark("sp-temp", h.gpu_temp, ths.gpu.max_c + 4, marks(ths.gpu), 30);
+    if (hw.gpu_temp != null || (hw.gpus && hw.gpus.length)) $("ms-temp").textContent += markNote(ths.gpu);
+  }
+  if (!th) {
+    setMetric("thermal", null, "", "off: no \"thermal\" section in the run config");
+    setMetric("throttle", null, "", "off: no \"thermal\" section in the run config");
+  } else {
+    const ssd = ths.ssd;
+    setMetric("thermal", ssd && ssd.temp != null ? fmt(ssd.temp) : null, "°C",
+              ssd ? `throttle from ${fmt(ssd.start_c)} °C, full at ${fmt(ssd.max_c)} °C` : "not watched",
+              ssd ? ssd.where : "");
+    const each = Object.entries(ths).map(([k, x]) => `${k.toUpperCase()} ${x.temp == null ? "–" : fmt(x.temp)} °C (${fmt(x.start_c)}–${fmt(x.max_c)})`);
+    setMetric("throttle", fmt(th.pause), "%", th.pause > 0 ? `engine paused, for the ${th.by}` : "not throttling",
+              `${each.join(", ")}; paused at most ${fmt(th.max_pause)}% of every ${fmt(th.period_s)} s; ${fmt(th.paused_s)} s paused since the server started`);
+  }
+  spark("sp-thermal", h.thermal_temp, ths.ssd ? ths.ssd.max_c + 4 : 0, marks(ths.ssd), 30);
+  spark("sp-throttle", h.thermal_pause, 100);
   setMetric("ram", hw.ram_used == null ? null : gb(hw.ram_used), hw.ram_total ? `/ ${gb(hw.ram_total, 0)} GB` : "GB",
             hw.ram_total ? `${fmt((100 * hw.ram_used) / hw.ram_total)}% in use` : "");
   spark("sp-ram", h.ram_used, hw.ram_total);
