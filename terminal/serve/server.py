@@ -627,6 +627,7 @@ from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
 from serve import lifeline  # noqa: E402
+from serve import thermal  # noqa: E402
 from serve.structured import (  # noqa: E402
     StructuredOutputError, build_qwen_tool_call_structural_tag, extract_json, prepare_format, validated_json,
 )
@@ -8036,7 +8037,8 @@ class Service:
         # the PC's real network IP (what another device types in), shown in About > This PC; worked out once at serve()
         self.server_ip: str | None = None
         self.status = {"busy": False, "queued": 0}      # GET /status: what the model is doing right now
-        self.rate = collections.deque(maxlen=32)        # (time, generated) samples for the live tok/s window
+        self.rate = collections.deque(maxlen=256)       # (time, generated) samples for the live tok/s window (6 s of them
+        #                                                 while the thermal control loop pauses the engine: _rate_window)
         # "parallel" (the engine's batch slots): every running request's own status and rate window; self.status
         # then says busy while any runs and shows the newest one
         self.live_reqs: dict[int, tuple[dict, collections.deque]] = {}
@@ -10149,7 +10151,7 @@ class Service:
             from serve.telemetry import Telemetry
             self.telemetry = Telemetry(extra=lambda: {"tok_s": self._tok_s(), "tok_s_mean": self._tok_s_mean(),
                                                     "prefill_tok_s_mean": self._prefill_tok_s_mean(),
-                                                    "expert_slots": self._expert_slots()},
+                                                    "expert_slots": self._expert_slots(), **self._thermal_now()},
                                        gpu_index=int(getattr(self, "gpu_index", 0) or 0),
                                        gpu_indices=getattr(self, "gpu_indices", None),
                                        amd=getattr(self, "backend", None) == "hip")
@@ -10163,6 +10165,15 @@ class Service:
                     return any((g.get("util") or 0) >= 10 for g in (now.get("gpus") or ()))
                 self.engine.gpu_busy = _any_gpu_busy
 
+    def _thermal_now(self) -> dict:
+        """The thermal control loop's state for the Monitor (serve/thermal.py), and the SSD's temperature and the
+        pause share as series; nothing when the run config has no "thermal" section."""
+        gov = getattr(self, "thermal", None)
+        if gov is None:
+            return {"thermal": None}
+        st = gov.status()
+        return {"thermal": st, "thermal_temp": (st["sensors"].get("ssd") or {}).get("temp"), "thermal_pause": st["pause"]}
+
     def _expert_slots(self):
         """The experts in VRAM now, as the engine last said (strata-poly's CSTAT lines keep it current as the expert
         cache gives VRAM to the attention caches and takes it back)."""
@@ -10171,22 +10182,32 @@ class Service:
     def _tok_s(self):
         """tok/s over the last RATE_WINDOW_S seconds.  Returns 0.0 while nothing is generating.  With parallel requests:
         the sum of theirs."""
+        window = self._rate_window()
         with self.status_lock:
             many = [(dict(st), list(rt)) for st, rt in self.live_reqs.values()]
         if many:
-            return sum(self._rate_of(st, rt) for st, rt in many)
+            return sum(self._rate_of(st, rt, window) for st, rt in many)
         with self.status_lock:
             s = dict(self.status)
             rate = list(self.rate)
-        return self._rate_of(s, rate)
+        return self._rate_of(s, rate, window)
+
+    def _rate_window(self) -> float:
+        """The live tok/s window: RATE_WINDOW_S, or three of the thermal control loop's periods while it pauses the
+        engine, so that each reading holds the same share of stopped time and shows the speed in effect rather than
+        whether a sample fell on a pause."""
+        gov = getattr(self, "thermal", None)
+        if gov is not None and gov.share > 0:
+            return max(RATE_WINDOW_S, 3 * gov.s["period_s"])
+        return RATE_WINDOW_S
 
     @staticmethod
-    def _rate_of(s, rate):
+    def _rate_of(s, rate, window=RATE_WINDOW_S):
         if not s.get("busy") or not s.get("first_token"):
             return 0.0
         now = time.time()
         newest = rate[-1] if rate else None
-        oldest = next(((t, g) for t, g in rate if now - t <= RATE_WINDOW_S), None)
+        oldest = next(((t, g) for t, g in rate if now - t <= window), None)
         if newest and oldest and newest[0] - oldest[0] >= RATE_MIN_SPAN_S:
             return max(0.0, (newest[1] - oldest[1]) / (newest[0] - oldest[0]))
         return s["generated"] / max(RATE_MIN_SPAN_S, now - s["first_token"])
@@ -12670,7 +12691,7 @@ class Service:
         # window (self.status says busy while any runs); one at a time they are self.status / self.rate, as before
         par = bool(getattr(self.engine, "batch", 0))
         st = {} if par else self.status
-        rate = collections.deque(maxlen=32) if par else self.rate
+        rate = collections.deque(maxlen=256) if par else self.rate
         request_id = uuid.uuid4().hex[:12]
         setattr(cancel, "_strata_request_id", request_id)
         deadline = time.monotonic() + self.queue_timeout_s if self.queue_timeout_s is not None else None
@@ -17524,6 +17545,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     bound_port = httpd.server_address[1]               # --port 0: report the port the OS actually assigned
     svc.start_idle_unload()
     svc.start_vision_idle()
+    svc.thermal = thermal.start(svc, cfg)               # the run config's "thermal": the engine paused while a sensor runs hot
     here = "[::1]" if a.host == "::" else "127.0.0.1" if a.host in ("0.0.0.0", "") else f"[{a.host}]" if ":" in a.host else a.host
     print(f"ready: http://{here}:{bound_port}/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, "
           f"context {engine.max_context} tokens{', images on' if svc.has_vision() else ''}"
